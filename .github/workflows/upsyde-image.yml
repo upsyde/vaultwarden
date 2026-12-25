@@ -1,0 +1,62 @@
+# Upsyde's build of Vaultwarden: the upstream release this branch is on, PostgreSQL and S3 only
+# (the database is RDS, files are in S3), pushed to Upsyde's ECR. The upstream workflows are
+# removed on this branch; `main` stays a plain mirror of dani-garcia/vaultwarden.
+#
+# Repository variables (not secrets, but kept out of a public repository's code):
+#   ECR_REGISTRY        <account>.dkr.ecr.eu-north-1.amazonaws.com
+#   AWS_IMAGE_ROLE_ARN  the push role of upsyde/infrastructure 24-vaultwarden; it trusts only
+#                       refs/heads/upsyde of this repository.
+name: upsyde image
+
+on:
+  push:
+    branches: [upsyde]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upsyde-image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    if: github.repository == 'upsyde/vaultwarden' && github.ref == 'refs/heads/upsyde'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REPOSITORY: upsyde/vaultwarden
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_IMAGE_ROLE_ARN }}
+          aws-region: eu-north-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Tag
+        id: tag
+        run: |
+          echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "time=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.tag.outputs.time }}
+        with:
+          context: .
+          file: docker/Dockerfile.debian
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            DB=postgresql,s3
+            VW_VERSION=1.38.0-upsyde-${{ steps.tag.outputs.tag }}
+          tags: ${{ vars.ECR_REGISTRY }}/${{ env.REPOSITORY }}:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=vaultwarden
+          cache-to: type=gha,scope=vaultwarden,mode=max
