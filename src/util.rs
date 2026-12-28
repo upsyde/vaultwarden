@@ -129,9 +129,12 @@ impl Fairing for AppHeaders {
 
             res.set_raw_header("Content-Security-Policy", csp);
             // Upsyde: with an allowed framing origin (the super-app), CSP frame-ancestors alone decides; X-Frame-Options
-            // would contradict it in browsers that still read it
+            // would contradict it in browsers that still read it. Rocket's default Shield sets it too (see the
+            // connector.html case above), so it is removed, not just left unset.
             if CONFIG.allowed_iframe_ancestors().trim().is_empty() {
                 res.set_raw_header("X-Frame-Options", "SAMEORIGIN");
+            } else {
+                res.remove_header("X-Frame-Options");
             }
         }
 
