@@ -928,6 +928,14 @@ make_config! {
         sso_client_cache_expiration:    u32,    true,   def,    0;
         /// Log all tokens |> `LOG_LEVEL=debug` or `LOG_LEVEL=info,vaultwarden::sso=debug` is required
         sso_debug_tokens:               bool,   true,   def,    false;
+        /// Upsyde: super-app frame sign-in |> Zitadel project id whose narrowed tokens the super-app hands the web vault in its frame (src/upsyde_embed.rs). Empty: off
+        upsyde_embed_project_id:        String, true,   def,    String::new();
+        /// Upsyde: role the person needs in that project
+        upsyde_embed_role:              String, true,   def,    "user".to_owned();
+        /// Upsyde: client id of the project's API app (introspection)
+        upsyde_embed_client_id:         String, true,   def,    String::new();
+        /// Upsyde: client secret of the project's API app (introspection)
+        upsyde_embed_client_secret:     Pass,   true,   def,    String::new();
     },
 
     /// Yubikey settings
@@ -1236,6 +1244,21 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         validate_internal_sso_issuer_url(&cfg.sso_authority)?;
         validate_internal_sso_redirect_url(&cfg.sso_callback_path)?;
         validate_sso_master_password_policy(cfg.sso_master_password_policy.as_ref())?;
+
+        // Upsyde: the frame sign-in stores no IdP token, so the session must be Vaultwarden's own (src/upsyde_embed.rs)
+        if !cfg.upsyde_embed_project_id.is_empty() {
+            if cfg.upsyde_embed_client_id.is_empty() || cfg.upsyde_embed_client_secret.is_empty() {
+                err!(
+                    "`UPSYDE_EMBED_CLIENT_ID` and `UPSYDE_EMBED_CLIENT_SECRET` must be set with `UPSYDE_EMBED_PROJECT_ID`"
+                )
+            }
+            if !cfg.sso_auth_only_not_session {
+                err!("`UPSYDE_EMBED_PROJECT_ID` needs `SSO_AUTH_ONLY_NOT_SESSION=true`")
+            }
+            if cfg.allowed_iframe_ancestors.trim().is_empty() {
+                err!("`UPSYDE_EMBED_PROJECT_ID` needs `ALLOWED_IFRAME_ANCESTORS` (the super-app origin)")
+            }
+        }
     }
 
     if cfg._enable_yubico {
