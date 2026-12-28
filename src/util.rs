@@ -128,7 +128,11 @@ impl Fairing for AppHeaders {
             };
 
             res.set_raw_header("Content-Security-Policy", csp);
-            res.set_raw_header("X-Frame-Options", "SAMEORIGIN");
+            // Upsyde: with an allowed framing origin (the super-app), CSP frame-ancestors alone decides; X-Frame-Options
+            // would contradict it in browsers that still read it
+            if CONFIG.allowed_iframe_ancestors().trim().is_empty() {
+                res.set_raw_header("X-Frame-Options", "SAMEORIGIN");
+            }
         }
 
         // Disable cache unless otherwise specified

@@ -198,6 +198,11 @@ WORKDIR /
 COPY docker/healthcheck.sh docker/start.sh /
 
 COPY --from=vault /web-vault ./web-vault
+# Upsyde: the web vault inside the super-app frame (src/upsyde_embed.rs, docker/upsyde-web/upsyde-frame.js)
+COPY docker/upsyde-web/upsyde-embed.js docker/upsyde-web/upsyde-frame.js ./web-vault/
+RUN grep -q '</body>' /web-vault/index.html && \
+    sed -i 's|</body>|<script type="module" src="upsyde-frame.js"></script></body>|' /web-vault/index.html && \
+    grep -q 'upsyde-frame.js' /web-vault/index.html
 COPY --from=build /app/target/final/vaultwarden .
 
 HEALTHCHECK --interval=60s --timeout=10s CMD ["/healthcheck.sh"]

@@ -53,7 +53,8 @@ pub fn routes() -> Vec<Route> {
         get_webauthn_login_assertion_options,
         authorize,
         oidcsignin,
-        oidcsignin_error
+        oidcsignin_error,
+        upsyde_embed
     ]
 }
 
@@ -1480,6 +1481,13 @@ async fn authorize(data: AuthorizeData, cookies: &CookieJar<'_>, secure: Secure,
         err!("Unsupported code challenge method");
     }
 
+    // Upsyde: the super-app frame already proved who this is (src/upsyde_embed.rs): no redirect to the IdP
+    if let Some(redirect) =
+        upsyde_embed_authorize(&client_id, state.clone(), code_challenge.clone(), cookies, &conn).await?
+    {
+        return Ok(redirect);
+    }
+
     // Generate browser-binding token. Stored hashed in DB; raw value handed to the browser as a cookie.
     // Validated on /connect/oidc-signin
     let binding_token = data_encoding::BASE64URL_NOPAD.encode(&crypto::get_random_bytes::<32>());
@@ -1541,4 +1549,117 @@ mod tests {
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Upsyde: sign-in from the super-app frame (src/upsyde_embed.rs)
+
+const UPSYDE_EMBED_COOKIE_PATH: &str = "/identity/connect/";
+
+/// The frame script's call: its own header, and (where the browser says it) from this very origin
+struct UpsydeEmbedCaller;
+
+#[rocket::async_trait]
+impl<'r> rocket::request::FromRequest<'r> for UpsydeEmbedCaller {
+    type Error = &'static str;
+
+    async fn from_request(req: &'r rocket::Request<'_>) -> rocket::request::Outcome<Self, Self::Error> {
+        use rocket::{http::Status, request::Outcome};
+        let headers = req.headers();
+        if headers.get_one(crate::upsyde_embed::EMBED_HEADER) != Some("1") {
+            return Outcome::Error((Status::Forbidden, "missing embed header"));
+        }
+        match headers.get_one("Sec-Fetch-Site") {
+            None | Some("same-origin") => Outcome::Success(Self),
+            Some(_) => Outcome::Error((Status::Forbidden, "not same-origin")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UpsydeEmbedData {
+    token: String,
+}
+
+#[post("/upsyde/embed", data = "<data>")]
+async fn upsyde_embed(
+    _caller: UpsydeEmbedCaller,
+    data: Json<UpsydeEmbedData>,
+    cookies: &CookieJar<'_>,
+    secure: Secure,
+) -> EmptyResult {
+    if !crate::upsyde_embed::enabled() {
+        err_code!("Not enabled", rocket::http::Status::NotFound.code)
+    }
+    let claims = crate::upsyde_embed::verify(&data.token).await?;
+    cookies.add(
+        Cookie::build((crate::upsyde_embed::EMBED_COOKIE, crate::upsyde_embed::encode(&claims)))
+            .path(format!("{}{UPSYDE_EMBED_COOKIE_PATH}", CONFIG.domain_path()))
+            .max_age(rocket::time::Duration::seconds(crate::upsyde_embed::COOKIE_TTL_SECS))
+            // The super-app and this service are the same site (upsyde.org): Strict still reaches /connect/authorize
+            .same_site(SameSite::Strict)
+            .http_only(true)
+            .secure(secure.https)
+            .build(),
+    );
+    Ok(())
+}
+
+/// With a valid frame cookie and the web client: store the person as an authenticated SSO user and return the client
+/// straight to its connector with a code. `None`: no cookie (or another client) — upstream's redirect to the IdP.
+async fn upsyde_embed_authorize(
+    client_id: &str,
+    state: OIDCState,
+    code_challenge: OIDCCodeChallenge,
+    cookies: &CookieJar<'_>,
+    conn: &DbConn,
+) -> ApiResult<Option<Redirect>> {
+    if !crate::upsyde_embed::enabled() || client_id != "web" {
+        return Ok(None);
+    }
+    let Some(cookie) = cookies.get(crate::upsyde_embed::EMBED_COOKIE).map(|c| c.value().to_owned()) else {
+        return Ok(None);
+    };
+    // One use: whatever happens next, the cookie is gone
+    cookies.remove(
+        Cookie::build(crate::upsyde_embed::EMBED_COOKIE)
+            .path(format!("{}{UPSYDE_EMBED_COOKIE_PATH}", CONFIG.domain_path()))
+            .build(),
+    );
+    let claims = match crate::upsyde_embed::decode(&cookie) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Upsyde embed: cookie refused, falling back to the IdP: {e}");
+            return Ok(None);
+        }
+    };
+
+    // The token names the person by subject; the email comes from it or, when it has none, from the vault's own record
+    let email = if let Some(email) = claims.email.clone() {
+        email
+    } else if let Some((user, _)) = SsoUser::find_by_identifier(&claims.sub, conn).await {
+        user.email
+    } else {
+        err!("Sign in once at the vault's own address first, then open it in Upsyde again")
+    };
+
+    let redirect_uri = format!("{}/sso-connector.html", CONFIG.domain());
+    let code = OIDCCode::from(crypto::encode_random_bytes::<32>(&data_encoding::BASE64URL_NOPAD));
+    let nonce = crypto::encode_random_bytes::<16>(&data_encoding::BASE64URL_NOPAD);
+    let mut sso_auth = SsoAuth::new(state.clone(), code_challenge, nonce, redirect_uri.clone(), None);
+    sso_auth.code_response = Some(code.clone());
+    sso_auth.auth_response = Some(claims.authenticated_user(email));
+    sso_auth.save(conn).await?;
+    info!("Upsyde embed: SSO for {} from the super-app frame", claims.sub);
+
+    let mut url = match url::Url::parse(&redirect_uri) {
+        Ok(url) => url,
+        Err(err) => err!(format!("Failed to parse redirect uri ({redirect_uri}): {err}")),
+    };
+    url.query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &state)
+        .append_pair("scope", &AuthMethod::Sso.scope())
+        .append_pair("iss", &CONFIG.domain());
+    Ok(Some(Redirect::temporary(String::from(url))))
 }
