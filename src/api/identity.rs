@@ -54,7 +54,8 @@ pub fn routes() -> Vec<Route> {
         authorize,
         oidcsignin,
         oidcsignin_error,
-        upsyde_embed
+        upsyde_embed,
+        upsyde_code
     ]
 }
 
@@ -1643,13 +1644,7 @@ async fn upsyde_embed_authorize(
         err!("Sign in once at the vault's own address first, then open it in Upsyde again")
     };
 
-    let redirect_uri = format!("{}/sso-connector.html", CONFIG.domain());
-    let code = OIDCCode::from(crypto::encode_random_bytes::<32>(&data_encoding::BASE64URL_NOPAD));
-    let nonce = crypto::encode_random_bytes::<16>(&data_encoding::BASE64URL_NOPAD);
-    let mut sso_auth = SsoAuth::new(state.clone(), code_challenge, nonce, redirect_uri.clone(), None);
-    sso_auth.code_response = Some(code.clone());
-    sso_auth.auth_response = Some(claims.authenticated_user(email));
-    sso_auth.save(conn).await?;
+    let (code, redirect_uri) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, conn).await?;
     info!("Upsyde embed: SSO for {} from the super-app frame", claims.sub);
 
     let mut url = match url::Url::parse(&redirect_uri) {
@@ -1662,4 +1657,58 @@ async fn upsyde_embed_authorize(
         .append_pair("scope", &AuthMethod::Sso.scope())
         .append_pair("iss", &CONFIG.domain());
     Ok(Some(Redirect::temporary(String::from(url))))
+}
+
+/// Stores the checked person as an authenticated SSO user under a new one-time code, as the IdP's callback would: the
+/// code then goes through upstream's `/identity/connect/token` (PKCE, SSO user, device, 2FA, tokens)
+async fn upsyde_issue_code(
+    claims: &crate::upsyde_embed::EmbedClaims,
+    email: String,
+    state: OIDCState,
+    code_challenge: OIDCCodeChallenge,
+    conn: &DbConn,
+) -> ApiResult<(OIDCCode, String)> {
+    let redirect_uri = format!("{}/sso-connector.html", CONFIG.domain());
+    let code = OIDCCode::from(crypto::encode_random_bytes::<32>(&data_encoding::BASE64URL_NOPAD));
+    let nonce = crypto::encode_random_bytes::<16>(&data_encoding::BASE64URL_NOPAD);
+    let mut sso_auth = SsoAuth::new(state, code_challenge, nonce, redirect_uri.clone(), None);
+    sso_auth.code_response = Some(code.clone());
+    sso_auth.auth_response = Some(claims.authenticated_user(email));
+    sso_auth.save(conn).await?;
+    Ok((code, redirect_uri))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsydeCodeData {
+    token: String,
+    state: OIDCState,
+    code_challenge: OIDCCodeChallenge,
+}
+
+/// The super-app's native Passwords module (no frame, no redirect): the person's token, narrowed to this service's
+/// project, for a one-time code bound to the module's PKCE challenge; the module redeems it at `/identity/connect/token`
+/// (`grant_type=authorization_code`, `client_id=web`). The vault is still unlocked by the master password, on the
+/// device.
+#[post("/upsyde/code", data = "<data>")]
+async fn upsyde_code(_caller: UpsydeEmbedCaller, data: Json<UpsydeCodeData>, conn: DbConn) -> JsonResult {
+    if !crate::upsyde_embed::enabled() {
+        err_code!("Not enabled", rocket::http::Status::NotFound.code)
+    }
+    let UpsydeCodeData {
+        token,
+        state,
+        code_challenge,
+    } = data.into_inner();
+    let claims = crate::upsyde_embed::verify(&token).await?;
+    let email = if let Some(email) = claims.email.clone() {
+        email
+    } else if let Some((user, _)) = SsoUser::find_by_identifier(&claims.sub, &conn).await {
+        user.email
+    } else {
+        err!("Sign in once at the vault's own address first, then open it in Upsyde again")
+    };
+    let (code, _) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, &conn).await?;
+    info!("Upsyde: SSO for {} from the super-app's Passwords module", claims.sub);
+    Ok(Json(json!({ "code": code.to_string(), "state": state.to_string() })))
 }
