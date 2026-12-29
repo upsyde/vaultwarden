@@ -29,6 +29,13 @@ The Upsyde super-app (`upsyde/super-app`, module `passwords`, kind `embedded`) s
    the browser straight to `sso-connector.html` with a code. From there it is upstream's flow: code exchange with PKCE,
    the same SSO user (issuer + subject), then the master password.
 
+**Native Passwords module (no frame).** The super-app's own Passwords screens call this server through the
+super-app's same-origin proxy, so there is no cookie and no redirect: the module posts the same token, its PKCE
+`codeChallenge` and a `state` to `POST /identity/upsyde/code` (header `X-Upsyde-Embed: 1`) and gets a one-time
+`code` as JSON; it redeems it at `/identity/connect/token` (`grant_type=authorization_code`, `client_id=web`,
+`code_verifier`). The token is checked exactly as above; from the code on it is upstream's SSO login. The master
+password unlocks the vault on the device, as everywhere.
+
 Settings (all needed together; off while `UPSYDE_EMBED_PROJECT_ID` is empty):
 
 | Variable | Value |
