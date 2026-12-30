@@ -210,8 +210,11 @@ async fn sso_login(
     let ip = &client_header.ip;
     AuthMethod::Sso.check_scope(data.scope.as_ref())?;
 
-    // Ratelimit the login
-    crate::ratelimit::check_limit_login(&ip.ip)?;
+    // Ratelimit the login. A code of the super-app's Passwords module comes through the super-app's proxy, so every
+    // person shares its address: those codes are limited per person where they are issued (`upsyde_code`) instead
+    if !is_upsyde_native_code(data.code.as_ref(), conn).await {
+        crate::ratelimit::check_limit_login(&ip.ip)?;
+    }
 
     let (code, code_verifier) = match (data.code.as_ref(), data.code_verifier.as_ref()) {
         (None, _) => err!(
@@ -1644,7 +1647,7 @@ async fn upsyde_embed_authorize(
         err!("Sign in once at the vault's own address first, then open it in Upsyde again")
     };
 
-    let (code, redirect_uri) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, conn).await?;
+    let (code, redirect_uri) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, false, conn).await?;
     info!("Upsyde embed: SSO for {} from the super-app frame", claims.sub);
 
     let mut url = match url::Url::parse(&redirect_uri) {
@@ -1661,16 +1664,33 @@ async fn upsyde_embed_authorize(
 
 /// Stores the checked person as an authenticated SSO user under a new one-time code, as the IdP's callback would: the
 /// code then goes through upstream's `/identity/connect/token` (PKCE, SSO user, device, 2FA, tokens)
+/// Marks the nonce of a code issued by `upsyde_code` (the native module): such a code is redeemed through the
+/// super-app's proxy, so `sso_login` does not limit it by address (`upsyde_code` limits it per person)
+const UPSYDE_NATIVE_NONCE: &str = "upsyde-native.";
+
+async fn is_upsyde_native_code(code: Option<&OIDCCode>, conn: &DbConn) -> bool {
+    match code {
+        Some(code) => SsoAuth::find_by_code(code, conn).await.is_some_and(|a| a.nonce.starts_with(UPSYDE_NATIVE_NONCE)),
+        None => false,
+    }
+}
+
 async fn upsyde_issue_code(
     claims: &crate::upsyde_embed::EmbedClaims,
     email: String,
     state: OIDCState,
     code_challenge: OIDCCodeChallenge,
+    native: bool,
     conn: &DbConn,
 ) -> ApiResult<(OIDCCode, String)> {
     let redirect_uri = format!("{}/sso-connector.html", CONFIG.domain());
     let code = OIDCCode::from(crypto::encode_random_bytes::<32>(&data_encoding::BASE64URL_NOPAD));
-    let nonce = crypto::encode_random_bytes::<16>(&data_encoding::BASE64URL_NOPAD);
+    let random = crypto::encode_random_bytes::<16>(&data_encoding::BASE64URL_NOPAD);
+    let nonce = if native {
+        format!("{UPSYDE_NATIVE_NONCE}{random}")
+    } else {
+        random
+    };
     let mut sso_auth = SsoAuth::new(state, code_challenge, nonce, redirect_uri.clone(), None);
     sso_auth.code_response = Some(code.clone());
     sso_auth.auth_response = Some(claims.authenticated_user(email));
@@ -1701,6 +1721,8 @@ async fn upsyde_code(_caller: UpsydeEmbedCaller, data: Json<UpsydeCodeData>, con
         code_challenge,
     } = data.into_inner();
     let claims = crate::upsyde_embed::verify(&token).await?;
+    // Per person, not per address: every request comes from the super-app's proxy
+    crate::ratelimit::check_limit_login_of(&claims.sub)?;
     let email = if let Some(email) = claims.email.clone() {
         email
     } else if let Some((user, _)) = SsoUser::find_by_identifier(&claims.sub, &conn).await {
@@ -1708,7 +1730,7 @@ async fn upsyde_code(_caller: UpsydeEmbedCaller, data: Json<UpsydeCodeData>, con
     } else {
         err!("Sign in once at the vault's own address first, then open it in Upsyde again")
     };
-    let (code, _) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, &conn).await?;
+    let (code, _) = upsyde_issue_code(&claims, email, state.clone(), code_challenge, true, &conn).await?;
     info!("Upsyde: SSO for {} from the super-app's Passwords module", claims.sub);
     Ok(Json(json!({ "code": code.to_string(), "state": state.to_string() })))
 }

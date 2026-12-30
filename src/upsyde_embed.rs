@@ -169,6 +169,11 @@ pub async fn verify(token: &str) -> ApiResult<EmbedClaims> {
         Utc::now().timestamp(),
     ) {
         Ok(claims) => Ok(claims),
+        // No role in the vault's project: no access, and trying again will not help
+        Err(Refusal::Role) => err_code!(
+            format!("Upsyde embed: token refused ({:?})", Refusal::Role),
+            rocket::http::Status::Forbidden.code
+        ),
         Err(why) => err!(format!("Upsyde embed: token refused ({why:?})")),
     }
 }

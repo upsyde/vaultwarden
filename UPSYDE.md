@@ -36,6 +36,11 @@ super-app's same-origin proxy, so there is no cookie and no redirect: the module
 `code_verifier`). The token is checked exactly as above; from the code on it is upstream's SSO login. The master
 password unlocks the vault on the device, as everywhere.
 
+Every such request comes from the super-app's proxy, so all people share one address. Sign-ins are therefore limited
+per person (the token's `sub`, same quota as `LOGIN_RATELIMIT_*`) at `/identity/upsyde/code`, and the codes it issues
+(nonce `upsyde-native.…`) are not limited by address at `/identity/connect/token`; every other login still is. A token
+without the role gets 403 (other refusals stay 400).
+
 Settings (all needed together; off while `UPSYDE_EMBED_PROJECT_ID` is empty):
 
 | Variable | Value |

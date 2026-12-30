@@ -12,6 +12,13 @@ static LIMITER_LOGIN: LazyLock<Limiter> = LazyLock::new(|| {
     RateLimiter::keyed(Quota::with_period(seconds).expect("Non-zero login ratelimit seconds").allow_burst(burst))
 });
 
+/// Sign-ins of one person through the super-app's Passwords module (`/identity/upsyde/code`), same quota as by address
+static LIMITER_LOGIN_PERSON: LazyLock<Limiter<String>> = LazyLock::new(|| {
+    let seconds = Duration::from_secs(u64::from(CONFIG.login_ratelimit_seconds()));
+    let burst = NonZeroU32::new(u32::from(CONFIG.login_ratelimit_max_burst())).expect("Non-zero login ratelimit burst");
+    RateLimiter::keyed(Quota::with_period(seconds).expect("Non-zero login ratelimit seconds").allow_burst(burst))
+});
+
 static LIMITER_ADMIN: LazyLock<Limiter> = LazyLock::new(|| {
     let seconds = Duration::from_secs(u64::from(CONFIG.admin_ratelimit_seconds()));
     let burst = NonZeroU32::new(u32::from(CONFIG.admin_ratelimit_max_burst())).expect("Non-zero admin ratelimit burst");
@@ -38,6 +45,15 @@ pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
 
 pub fn check_limit_login(ip: &IpAddr) -> Result<(), Error> {
     match LIMITER_LOGIN.check_key(ip) {
+        Ok(()) => Ok(()),
+        Err(_e) => {
+            err_code!("Too many login requests", 429);
+        }
+    }
+}
+
+pub fn check_limit_login_of(person: &str) -> Result<(), Error> {
+    match LIMITER_LOGIN_PERSON.check_key(&person.to_owned()) {
         Ok(()) => Ok(()),
         Err(_e) => {
             err_code!("Too many login requests", 429);
